@@ -1098,7 +1098,15 @@ func TestIntegration(t *testing.T) {
 			return request("PUT", fmt.Sprintf("/api/admin/workplaces/%d", id), map[string]any{"name": "Updated", "hourlyPrice": 123400, "active": true, "linkedPlaceIds": links}, newAdmin)
 		}
 		expect(update(room, []int64{couch, chair}), 200)
-		expect(update(room, []int64{chair}), 409)
+		expect(update(room, []int64{chair}), 200)
+		expect(update(room, []int64{chair, spare}), 200)
+		if err := db.QueryRow(ctx, "SELECT count(*) FROM booking_resources WHERE booking_id=$1 AND resource_id=ANY($2)", roomBooking, []int64{room, chair, couch}).Scan(&resourceCount); err != nil || resourceCount != 3 {
+			t.Fatal("changing links must preserve existing booking resources", err)
+		}
+		expect(book(couch), 409)
+		otherBooking = bookingID(book(spare))
+		cancel(otherBooking)
+		expect(update(room, []int64{chair, couch}), 200)
 		expect(update(chair, []int64{chair}), 400)
 		expect(update(spare, []int64{room}), 400)
 		expect(update(chair, []int64{spare}), 400)

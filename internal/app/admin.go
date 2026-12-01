@@ -310,15 +310,7 @@ func (a *App) saveWorkplace(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if changed {
-			var booked bool
-			if err = tx.QueryRow(r.Context(), "SELECT EXISTS(SELECT 1 FROM bookings WHERE workplace_id=$1 AND cancelled_at IS NULL AND ends_at>now())", id).Scan(&booked); err != nil {
-				dbError(w, err)
-				return
-			}
-			if booked {
-				fail(w, 409, "Нельзя менять состав места, пока на него есть текущие или будущие брони. Сначала отмените или перенесите их.")
-				return
-			}
+			// Existing bookings retain their resource snapshot; links apply to new bookings.
 			var invalid bool
 			if err = tx.QueryRow(r.Context(), `SELECT EXISTS(SELECT 1 FROM unnest($2::bigint[]) selected(id) WHERE NOT EXISTS(SELECT 1 FROM workplaces p WHERE p.id=selected.id AND p.deleted_at IS NULL) OR EXISTS(SELECT 1 FROM workplace_links WHERE workplace_id=selected.id)) OR (cardinality($2::bigint[])>0 AND EXISTS(SELECT 1 FROM workplace_links WHERE linked_id=$1))`, id, ids).Scan(&invalid); err != nil {
 				dbError(w, err)
