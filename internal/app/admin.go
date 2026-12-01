@@ -3,6 +3,7 @@ package app
 import (
 	"errors"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"net/http"
 	"strings"
 	"time"
@@ -310,7 +311,6 @@ func (a *App) saveWorkplace(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if changed {
-			// Existing bookings retain their resource snapshot; links apply to new bookings.
 			var invalid bool
 			if err = tx.QueryRow(r.Context(), `SELECT EXISTS(SELECT 1 FROM unnest($2::bigint[]) selected(id) WHERE NOT EXISTS(SELECT 1 FROM workplaces p WHERE p.id=selected.id AND p.deleted_at IS NULL) OR EXISTS(SELECT 1 FROM workplace_links WHERE workplace_id=selected.id)) OR (cardinality($2::bigint[])>0 AND EXISTS(SELECT 1 FROM workplace_links WHERE linked_id=$1))`, id, ids).Scan(&invalid); err != nil {
 				dbError(w, err)
@@ -328,6 +328,29 @@ func (a *App) saveWorkplace(w http.ResponseWriter, r *http.Request) {
 				dbError(w, err)
 				return
 			}
+		}
+		// Also reconcile unchanged links saved before resource synchronization existed.
+		// Lock bookings before their resources to serialize concurrent cancellations.
+		if _, err = tx.Exec(r.Context(), "SELECT id FROM bookings WHERE workplace_id=$1 AND cancelled_at IS NULL AND ends_at>now() ORDER BY id FOR UPDATE", id); err != nil {
+			dbError(w, err)
+			return
+		}
+		if _, err = tx.Exec(r.Context(), `DELETE FROM booking_resources br USING bookings b
+WHERE br.booking_id=b.id AND b.workplace_id=$1 AND b.cancelled_at IS NULL AND b.ends_at>now()`, id); err != nil {
+			dbError(w, err)
+			return
+		}
+		if _, err = tx.Exec(r.Context(), `INSERT INTO booking_resources(booking_id,resource_id,starts_at,ends_at,cancelled_at)
+SELECT b.id,wr.resource_id,b.starts_at,b.ends_at,b.cancelled_at
+FROM bookings b JOIN workplace_resources wr ON wr.workplace_id=b.workplace_id
+WHERE b.workplace_id=$1 AND b.cancelled_at IS NULL AND b.ends_at>now()`, id); err != nil {
+			var pgErr *pgconn.PgError
+			if errors.As(err, &pgErr) && pgErr.Code == "23P01" {
+				fail(w, 409, "На связанных местах есть пересекающиеся брони. Перенесите или отмените конфликтующие записи и сохраните связи снова.")
+			} else {
+				dbError(w, err)
+			}
+			return
 		}
 	}
 	if err = tx.Commit(r.Context()); err != nil {

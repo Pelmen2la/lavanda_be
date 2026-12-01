@@ -8,7 +8,7 @@ CREATE VIEW workplace_resources AS
  SELECT id AS workplace_id,id AS resource_id FROM workplaces
  UNION SELECT workplace_id,linked_id FROM workplace_links;
 
--- A booking retains the physical places it occupied when it was created.
+-- Active current/future bookings are reconciled by saveWorkplace when links are saved.
 CREATE TABLE booking_resources (
  booking_id bigint NOT NULL REFERENCES bookings(id) ON DELETE CASCADE,
  resource_id bigint NOT NULL REFERENCES workplaces(id),

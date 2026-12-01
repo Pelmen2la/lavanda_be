@@ -1099,13 +1099,38 @@ func TestIntegration(t *testing.T) {
 		}
 		expect(update(room, []int64{couch, chair}), 200)
 		expect(update(room, []int64{chair}), 200)
-		expect(update(room, []int64{chair, spare}), 200)
-		if err := db.QueryRow(ctx, "SELECT count(*) FROM booking_resources WHERE booking_id=$1 AND resource_id=ANY($2)", roomBooking, []int64{room, chair, couch}).Scan(&resourceCount); err != nil || resourceCount != 3 {
-			t.Fatal("changing links must preserve existing booking resources", err)
+		couchBooking = bookingID(book(couch))
+		expect(update(room, []int64{chair, couch}), 409)
+		var links []int64
+		if err := db.QueryRow(ctx, "SELECT ARRAY(SELECT linked_id FROM workplace_links WHERE workplace_id=$1 ORDER BY linked_id)", room).Scan(&links); err != nil || len(links) != 1 || links[0] != chair {
+			t.Fatal("conflicting update must roll back links", err)
 		}
-		expect(book(couch), 409)
-		otherBooking = bookingID(book(spare))
-		cancel(otherBooking)
+		expect(book(chair), 409)
+		cancel(couchBooking)
+		expect(update(room, []int64{chair, spare}), 200)
+		if err := db.QueryRow(ctx, "SELECT count(*) FROM booking_resources WHERE booking_id=$1 AND resource_id=ANY($2)", roomBooking, []int64{room, chair, spare}).Scan(&resourceCount); err != nil || resourceCount != 3 {
+			t.Fatal("changing links must update existing booking resources", err)
+		}
+		expect(book(spare), 409)
+		couchBooking = bookingID(book(couch))
+		cancel(couchBooking)
+		// Saving the same links repairs bookings created before synchronization.
+		if _, err := db.Exec(ctx, "DELETE FROM booking_resources WHERE booking_id=$1 AND resource_id=$2", roomBooking, spare); err != nil {
+			t.Fatal(err)
+		}
+		expect(update(room, []int64{chair, spare}), 200)
+		expect(book(spare), 409)
+		var updatedSlots []Busy
+		response := request("GET", "/api/availability?date="+from.Format("2006-01-02"), nil, nil)
+		expect(response, 200)
+		json.Unmarshal(response.Body.Bytes(), &updatedSlots)
+		occupied := map[int64]bool{}
+		for _, slot := range updatedSlots {
+			occupied[slot.WorkplaceID] = true
+		}
+		if !occupied[spare] || !occupied[chair] || !occupied[room] || occupied[couch] {
+			t.Fatal("availability must reflect updated booking resources")
+		}
 		expect(update(room, []int64{chair, couch}), 200)
 		expect(update(chair, []int64{chair}), 400)
 		expect(update(spare, []int64{room}), 400)
@@ -1167,6 +1192,36 @@ func TestIntegration(t *testing.T) {
 		expect(request("DELETE", fmt.Sprintf("/api/admin/workplaces/%d", room), nil, newAdmin), 200)
 		chairBooking = bookingID(book(chair))
 		cancel(chairBooking)
+	})
+
+	t.Run("link updates preserve historical and cancelled bookings", func(t *testing.T) {
+		var placeID, childID int64
+		for _, target := range []*int64{&placeID, &childID} {
+			if err := db.QueryRow(ctx, "INSERT INTO workplaces(name,hourly_price) VALUES('Link history test',1000) RETURNING id").Scan(target); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, cancelled := range []bool{false, true} {
+			start := time.Now().In(Moscow).AddDate(0, 0, -2)
+			if cancelled {
+				start = start.AddDate(0, 0, 4)
+			}
+			start = time.Date(start.Year(), start.Month(), start.Day(), 10, 0, 0, 0, Moscow)
+			if _, err := db.Exec(ctx, `INSERT INTO bookings(workplace_id,client_id,starts_at,ends_at,hourly_price,created_by,cancelled_at)
+SELECT $1,client_id,$2,$3,1000,id,CASE WHEN $4 THEN now() END FROM accounts LIMIT 1`, placeID, start, start.Add(time.Hour), cancelled); err != nil {
+				t.Fatal(err)
+			}
+		}
+		response := request("PUT", fmt.Sprintf("/api/admin/workplaces/%d", placeID), map[string]any{"name": "Updated", "hourlyPrice": 2000, "active": true, "linkedPlaceIds": []int64{childID}}, newAdmin)
+		expect(response, 200)
+		var count int
+		if err := db.QueryRow(ctx, `SELECT count(*) FROM booking_resources br JOIN bookings b ON b.id=br.booking_id
+WHERE b.workplace_id=$1 AND br.resource_id=$1 AND b.hourly_price=1000`, placeID).Scan(&count); err != nil || count != 2 {
+			t.Fatal("historical and cancelled bookings must keep original resources and price", err)
+		}
+		if err := db.QueryRow(ctx, "SELECT count(*) FROM booking_resources WHERE resource_id=$1", childID).Scan(&count); err != nil || count != 0 {
+			t.Fatal("historical and cancelled bookings must not acquire linked resources", err)
+		}
 	})
 
 }
